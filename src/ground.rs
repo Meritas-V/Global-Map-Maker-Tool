@@ -386,9 +386,10 @@ pub fn build_patch_from(key: PatchKey, terrain: Option<&dyn terrain::HeightSourc
             }
         }
     }
-    // Beach weight per point: 1 on the sand, falling to 0 over 4..40 m of (smoothed) height. Then the neighbour rule:
+    // Beach weight per point: 1 on the sand, falling to 0 over BEACH_LO..BEACH_HI (10..60 m) of (smoothed) height. Then the neighbour rule:
     // a point is at least as much beach as the least beachy of its 8 neighbours.
-    let beach0: Vec<f32> = shore.iter().map(|&hs| 1.0 - smoothstep32(4.0, 40.0, hs)).collect();
+    let (b_lo, b_hi) = terrain::beach_range();
+    let beach0: Vec<f32> = shore.iter().map(|&hs| 1.0 - smoothstep32(b_lo, b_hi, hs)).collect();
     let beach = if BEACH_NEIGHBOUR_RULE.load(std::sync::atomic::Ordering::Relaxed) { fill_beach(&beach0, m) } else { beach0 };
     let vertex = |i: usize, j: usize| {
         let (gi, gj) = (i + 1, j + 1);

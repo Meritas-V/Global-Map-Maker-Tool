@@ -128,6 +128,10 @@ pub struct PlanetSettings {
     pub biomes: BiomeMode,
     /// How many natural cave sites there are (used once caves exist).
     pub cave_amount: f64,
+    /// 0..1: one big supercontinent .. many small plates and deep rifts that split the continents.
+    pub fragmentation: f64,
+    /// 0..1: few islands .. many microcontinents, island arcs and hotspot chains.
+    pub islands: f64,
 }
 
 impl Default for PlanetSettings {
@@ -141,6 +145,8 @@ impl Default for PlanetSettings {
             wetness: 0.5,
             biomes: BiomeMode::Earthlike,
             cave_amount: 10.0,
+            fragmentation: 0.5,
+            islands: 0.5,
         }
     }
 }

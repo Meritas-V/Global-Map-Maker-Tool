@@ -108,8 +108,6 @@ struct GpuPatch {
 
 /// How quickly the flying camera's ground level follows the land (seconds): it glides over ridges instead of bobbing.
 const GLIDE_TAU: f64 = 0.45;
-/// Inside, the camera never gets closer to the real ground than this fraction of its height.
-const CLEARANCE: f64 = 0.25;
 /// Render distance inside: default and limits (km).
 const RENDER_KM_DEFAULT: f64 = 300.0;
 const RENDER_KM_MIN: f64 = 1.5;
@@ -177,7 +175,11 @@ struct Gpu {
     /// Only the pixel layer / highlight changed (painting, hover): the ground mesh is kept.
     pixels_dirty: bool,
     hex_count: usize,
-    /// Inside: height above the (smoothed) ground the user asked for, in globe radii.
+    /// Inside: the camera's own distance from the globe's center (globe radii). Nothing but the keys and the scroll wheel
+    /// changes it: the ground under you rising or falling does not move you.
+    fly_r: f64,
+    /// Inside: the zoom set with the scroll wheel (globe radii). It is the scale of things (speed, zoom steps) and
+    /// stays as it is however high or low you float.
     fly_alt: f64,
     /// Inside: render distance in km (PageUp / PageDown).
     render_km: f64,
@@ -193,8 +195,6 @@ struct Gpu {
     paint: PaintStore,
     /// Mouse position in window pixels.
     cursor: Option<(f64, f64)>,
-    /// Inside: climb above (+) or sink below (-) the zoom height as a fraction of it (Space / Ctrl). Zoom stays.
-    lift: f64,
     space: bool,
     ctrl: bool,
     alt: bool,
@@ -220,6 +220,8 @@ struct Gpu {
     ov_win: [Option<global_map_maker::sculpt_overlay::Window>; 2],
     ov_live: Option<usize>,
     ov_commit: [Option<HashSet<PatchKey>>; 2],
+    /// The world being made: its progress counter and where the result comes from.
+    world_job: Option<(Arc<std::sync::atomic::AtomicUsize>, std::sync::mpsc::Receiver<(PlanetSettings, global_map_maker::worldgen::WorldGrid)>)>,
     /// Debug: layers switched off (F1..F6), bit set = off. See the `dbg` uniform in ground.wgsl.
     dbg: u32,
     /// The hex under the mouse, at the current display resolution.
@@ -313,7 +315,13 @@ impl Gpu {
 
         // Tiles are kept on disk between runs (cache/tiles, ignored by git); the coarse levels are made in the
         // background once, so the next start finds them ready.
-        let terrain = Arc::new(TileStore::with_disk(Terrain::with_settings(&PlanetSettings::default()), std::path::Path::new("cache/tiles")));
+        // The world itself (plates, uplift, water) is kept in cache/world: the first start of a planet makes it (some
+        // seconds), the next ones read it.
+        let start = PlanetSettings::default();
+        let t0 = Instant::now();
+        let world = global_map_maker::worldgen::WorldGrid::load_or_make(std::path::Path::new("cache/world"), &start, global_map_maker::worldgen::WORLD_LEVEL, None);
+        println!("world ready in {:.1?}", t0.elapsed());
+        let terrain = Arc::new(TileStore::with_disk(Terrain::with_settings(&start).with_world(Arc::new(world)), std::path::Path::new("cache/tiles")));
         {
             let t = terrain.clone();
             let workers = (std::thread::available_parallelism().map_or(2, |n| n.get()) / 4).max(1);
@@ -643,6 +651,7 @@ impl Gpu {
             dirty: true,
             pixels_dirty: false,
             hex_count: 0,
+            fly_r: 1.0 + INSIDE_ENTER_ALT,
             fly_alt: INSIDE_ENTER_ALT,
             render_km: RENDER_KM_DEFAULT,
             floor_smooth: 1.0,
@@ -654,7 +663,6 @@ impl Gpu {
             hex: false,
             paint: PaintStore::default(),
             cursor: None,
-            lift: 0.0,
             space: false,
             ctrl: false,
             alt: false,
@@ -671,6 +679,7 @@ impl Gpu {
             ov_win: [None, None],
             ov_live: None,
             ov_commit: [None, None],
+            world_job: None,
             dbg: 0,
             hover: None,
             disp_res: 0,
@@ -744,9 +753,9 @@ impl Gpu {
     fn enter_inside(&mut self) {
         let dir = self.camera.eye64().normalize();
         self.camera.fly = Some(Fly { dir, heading: 0.0, tilt: INSIDE_ENTER_TILT });
-        self.fly_alt = INSIDE_ENTER_ALT;
-        self.lift = 0.0;
         self.floor_smooth = self.camera.floor;
+        self.fly_r = self.camera.floor + INSIDE_ENTER_ALT;
+        self.fly_alt = INSIDE_ENTER_ALT;
         self.last_glide = Instant::now();
         self.camera.distance = self.camera.floor + INSIDE_ENTER_ALT;
         self.shape_start = None;
@@ -820,12 +829,53 @@ impl Gpu {
             .collect()
     }
 
-    /// Throws the current planet away and builds the one the Planet view describes: new tile store (its cache
-    /// folder is named after what the terrain looks like, so settings never mix), new loader, empty mesh caches.
-    fn new_planet(&mut self) {
+    /// Makes the world the Planet view describes in the background (or reads it from the cache); `poll_world` builds
+    /// the planet when it is ready. The old planet stays on screen meanwhile.
+    fn start_world(&mut self) {
+        if self.world_job.is_some() {
+            return;
+        }
         let settings = self.ribbon.planet.clone();
+        let progress = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let p = progress.clone();
+        std::thread::Builder::new()
+            .name("worldgen".into())
+            .spawn(move || {
+                let grid = global_map_maker::worldgen::WorldGrid::load_or_make(std::path::Path::new("cache/world"), &settings, global_map_maker::worldgen::WORLD_LEVEL, Some(&p));
+                let _ = tx.send((settings, grid));
+            })
+            .ok();
+        self.world_job = Some((progress, rx));
+        self.ribbon.making_progress = Some(0.0);
+    }
+
+    /// Moves the progress bar; throws the current planet away and builds the new one once its world is ready: new tile
+    /// store (its cache folder is named after what the terrain looks like, so settings never mix), new loader, empty
+    /// mesh caches.
+    fn poll_world(&mut self) {
+        let Some((progress, rx)) = self.world_job.as_ref() else { return };
+        let steps = global_map_maker::worldgen::steps(global_map_maker::worldgen::WORLD_LEVEL) as f32;
+        self.ribbon.making_progress = Some((progress.load(std::sync::atomic::Ordering::Relaxed) as f32 / steps).clamp(0.0, 0.99));
+        match rx.try_recv() {
+            Ok((settings, grid)) => {
+                self.world_job = None;
+                self.ribbon.making_progress = None;
+                self.build_planet(Terrain::with_settings(&settings).with_world(Arc::new(grid)));
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                self.window.request_redraw(); // keep the bar moving
+            }
+            Err(_) => {
+                self.world_job = None;
+                self.ribbon.making_progress = None;
+            }
+        }
+    }
+
+    fn build_planet(&mut self, planet: Terrain) {
         self.stroke_end();
-        let terrain = Arc::new(TileStore::with_disk(Terrain::with_settings(&settings), std::path::Path::new("cache/tiles")));
+        let terrain = Arc::new(TileStore::with_disk(planet, std::path::Path::new("cache/tiles")));
         {
             let t = terrain.clone();
             let workers = (std::thread::available_parallelism().map_or(2, |n| n.get()) / 4).max(1);
@@ -1062,14 +1112,9 @@ impl Gpu {
         self.inside() && (self.keys.iter().any(|k| *k) || self.space != self.ctrl)
     }
 
-    /// Camera height above the ground: the zoom height, plus whatever Space / Ctrl lifted it by.
+    /// Camera height above the (smoothed) ground right now: only used to scale speed, detail and zoom steps.
     fn fly_height(&self) -> f64 {
-        self.fly_alt * (1.0 + self.lift)
-    }
-
-    fn clamp_lift(&mut self) {
-        let top = (INSIDE_MAX_ALT / self.fly_alt.max(INSIDE_MIN_ALT) - 1.0).clamp(0.0, 20.0);
-        self.lift = self.lift.clamp(-(1.0 - CLEARANCE), top);
+        (self.fly_r - self.floor_smooth).max(INSIDE_MIN_ALT)
     }
 
     /// Locked to the camera: flying inside, unless Tab / Alt say otherwise.
@@ -1113,9 +1158,9 @@ impl Gpu {
         if !self.moving() {
             return;
         }
-        let alt = self.fly_height().max(INSIDE_MIN_ALT);
+        let alt = self.fly_alt.max(INSIDE_MIN_ALT);
         let boost = if self.shift { FLY_BOOST } else { 1.0 };
-        let speed = alt * FLY_SPEED * boost;
+        let speed = alt * FLY_SPEED * boost * self.ribbon.speed_mul;
         let [w, a, s, d] = self.keys.map(|k| k as i32 as f64);
         let (ahead, right) = (w - s, d - a);
         if let Some(f) = self.camera.fly.as_mut() {
@@ -1128,11 +1173,10 @@ impl Gpu {
                 self.dirty = true;
             }
         }
-        // Space / Ctrl: up and down at the current zoom's speed. The zoom (fly_alt) itself does not change.
+        // Space / Ctrl: straight up and down, at the speed of the current height. No ceiling, no floor.
         let climb = self.space as i32 as f64 - self.ctrl as i32 as f64;
         if climb != 0.0 {
-            self.lift += climb * FLY_SPEED * boost * dt * (1.0 + self.lift).max(0.25);
-            self.clamp_lift();
+            self.fly_r += climb * speed * dt;
             self.dirty = true;
         }
     }
@@ -1146,16 +1190,21 @@ impl Gpu {
         let above = self.camera.height();
         let mut gliding = false;
         if self.inside() && !self.hex {
-            // Flying: ride on a smoothed ground level (like a ghost, not a walker) but never closer to the
-            // real ground than CLEARANCE x height.
+            // Flying: the camera floats where you put it. The smoothed ground level only decides the scale of
+            // things (speed, detail, near plane), it never pushes the camera.
             let (f, exact) = self.ground_under_camera();
+            // The ground is solid: you can float anywhere above it, but not through it. A small margin (a fraction of the
+            // zoom, never under about 3 m) keeps the near plane from cutting into the slope in front of you.
+            self.fly_r = self.fly_r.max(exact + (0.02 * self.fly_alt).max(2.0 * INSIDE_MIN_ALT));
             let target = self.smoothed_ground(f);
             let now = Instant::now();
             let dt = now.duration_since(self.last_glide).as_secs_f64().min(0.25);
             self.last_glide = now;
             self.floor_smooth += (target - self.floor_smooth) * (1.0 - (-dt / GLIDE_TAU).exp());
-            self.camera.floor = self.floor_smooth;
-            self.camera.distance = (self.floor_smooth + self.fly_height()).max(exact + CLEARANCE * self.fly_alt);
+            // Ground level as the camera sees it; never above the lens, so "height" stays positive when you
+            // float into a mountain.
+            self.camera.floor = self.floor_smooth.min(self.fly_r - INSIDE_MIN_ALT);
+            self.camera.distance = self.fly_r;
             self.max_freq = self.ground_under_camera().0;
             gliding = (target - self.floor_smooth).abs() > 0.01 * self.fly_alt;
         } else {
@@ -1243,7 +1292,7 @@ impl Gpu {
                         let [wk, ak, sk, dk] = self.keys.map(|k| k as i32 as f64);
                         let mv = (n * ch + e * sh) * (wk - sk) + (e * ch - n * sh) * (dk - ak);
                         if mv.length() > 0.0 {
-                            let speed = self.fly_height().max(INSIDE_MIN_ALT) * FLY_SPEED * if self.shift { FLY_BOOST } else { 1.0 };
+                            let speed = self.fly_alt.max(INSIDE_MIN_ALT) * FLY_SPEED * self.ribbon.speed_mul * if self.shift { FLY_BOOST } else { 1.0 };
                             f.dir = (f.dir.normalize() + mv / mv.length() * speed * AHEAD_SECONDS).normalize();
                         }
                     }
@@ -1782,7 +1831,9 @@ impl Gpu {
         // Scale bar + zoom-depth ladder.
         self.overlay_count = 0;
         {
-            let mpp = meters_per_pixel(self.camera.height(), Camera::focal_px(self.config.height as f64));
+            // Inside the scale is the zoom you set, not the height you happen to float at.
+            let scale_h = if self.inside() { self.fly_alt } else { self.camera.height() };
+            let mpp = meters_per_pixel(scale_h, Camera::focal_px(self.config.height as f64));
             let mut hud = build_overlay(self.config.width, self.config.height, mpp, self.disp_res, MAX_PAINT_RES);
             hud.truncate(OVERLAY_MAX_VERTS);
             self.queue.write_buffer(&self.overlay_buf, 0, bytemuck::cast_slice(&hud));
@@ -1793,12 +1844,15 @@ impl Gpu {
         let raw_input = self.egui_state.take_egui_input(&self.window);
         self.ribbon.ring = self.brush_ring();
         self.ribbon.inside = self.inside();
-        self.ribbon.height_m = if self.inside() { self.fly_height() } else { self.camera.height() } * global_map_maker::terrain::EARTH_RADIUS_M;
+        self.ribbon.height_m = if self.inside() { self.fly_alt } else { self.camera.height() } * global_map_maker::terrain::EARTH_RADIUS_M;
+        self.ribbon.alt_m = self.fly_height() * global_map_maker::terrain::EARTH_RADIUS_M;
+        self.ribbon.speed_mps = self.fly_alt.max(INSIDE_MIN_ALT) * FLY_SPEED * global_map_maker::terrain::EARTH_RADIUS_M;
         self.ribbon.cursor_free = self.cursor_locked != Some(true);
         self.ribbon.zoom_locked = self.zoom_locked;
         let ui_out = self.egui_ctx.run_ui(raw_input, |ui| {
             self.ribbon.show(ui);
             self.ribbon.crosshair(ui);
+            self.ribbon.fly_bar(ui);
         });
         self.egui_state.handle_platform_output(&self.window, ui_out.platform_output);
         let ui_jobs = self.egui_ctx.tessellate(ui_out.shapes, ui_out.pixels_per_point);
@@ -2078,13 +2132,16 @@ impl ApplicationHandler for App {
                 // Zoom by a percentage of the distance to the surface, so it feels even at any height.
                 let height = gpu.camera.height() * (-(scroll as f64) * 0.2).exp();
                 if gpu.inside() {
-                    let alt = gpu.fly_alt * (-(scroll as f64) * 0.2).exp();
+                    // Scroll changes the zoom (the scale) and moves the camera toward / away from the ground by the same
+                    // factor; Space / Ctrl later move it freely without touching the zoom.
+                    let k = (-(scroll as f64) * 0.2).exp();
+                    let alt = gpu.fly_alt * k;
                     if alt > INSIDE_MAX_ALT && scroll < 0.0 {
-                        gpu.leave_inside(); // zoomed out past the top of the scene: back to space
+                        gpu.leave_inside(); // scrolled out past the top of the scene: back to space
                     } else {
                         gpu.fly_alt = alt.clamp(INSIDE_MIN_ALT, INSIDE_MAX_ALT);
-                        gpu.clamp_lift();
-                        gpu.camera.distance = gpu.camera.floor + gpu.fly_height();
+                        gpu.fly_r = gpu.floor_smooth + (gpu.fly_height() * k).max(INSIDE_MIN_ALT);
+                        gpu.camera.distance = gpu.fly_r;
                     }
                 } else if !gpu.hex && height < OUTSIDE_MIN_H && scroll > 0.0 {
                     gpu.enter_inside(); // zoomed in far enough: down into the land
@@ -2224,8 +2281,9 @@ impl ApplicationHandler for App {
                 gpu.sync_cursor();
                 if gpu.ribbon.apply_planet {
                     gpu.ribbon.apply_planet = false;
-                    gpu.new_planet();
+                    gpu.start_world();
                 }
+                gpu.poll_world();
                 gpu.step();
                 gpu.draw();
                 if gpu.moving() || gpu.dirty || gpu.sculpting {

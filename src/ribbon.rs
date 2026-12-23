@@ -213,6 +213,8 @@ pub struct Ribbon {
     pub planet: PlanetSettings,
     /// Set by the Planet view's button; the app takes it and builds the planet.
     pub apply_planet: bool,
+    /// While a new world is being made: how far it is (0..1), set by the app.
+    pub making_progress: Option<f32>,
     /// The strip is shown (T toggles it).
     pub visible: bool,
     /// The big window next to the strip is open (the ">>" button).
@@ -221,6 +223,11 @@ pub struct Ribbon {
     pub inside: bool,
     pub cursor_free: bool,
     pub zoom_locked: bool,
+    /// Inside: height above the ground in meters, and the walking speed (m/s, shift not counted), set by the app.
+    pub alt_m: f64,
+    pub speed_mps: f64,
+    /// Inside: the user's factor on the flying speed (the slider of the speed bar).
+    pub speed_mul: f64,
 }
 
 impl Default for Ribbon {
@@ -233,12 +240,16 @@ impl Default for Ribbon {
             height_m: 1000.0,
             planet: PlanetSettings::default(),
             apply_planet: false,
+            making_progress: None,
             ring: Vec::new(),
             visible: true,
             open: false,
             inside: false,
             cursor_free: true,
             zoom_locked: false,
+            alt_m: 0.0,
+            speed_mps: 0.0,
+            speed_mul: 1.0,
         }
     }
 }
@@ -362,6 +373,33 @@ impl Ribbon {
         }
     }
 
+    /// Inside: a bar at the bottom of the screen with the height above the ground and the flying speed. The slider
+    /// scales the speed (works while the cursor is free: Tab).
+    pub fn fly_bar(&mut self, ui: &Ui) {
+        if !self.inside {
+            return;
+        }
+        let ctx = ui.ctx();
+        let fmt = |m: f64| if m >= 1000.0 { format!("{:.1} km", m / 1000.0) } else { format!("{:.0} m", m) };
+        let (alt, speed) = (self.alt_m, self.speed_mps * self.speed_mul);
+        #[allow(deprecated)]
+        let id = egui::Id::new("fly_bar");
+        egui::Area::new(id).anchor(egui::Align2::CENTER_BOTTOM, [0.0, -14.0]).show(ctx, |ui| {
+            egui::Frame::popup(ui.style()).show(ui, |ui| {
+                ui.set_width(330.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(format!("height {}", fmt(alt))).strong());
+                    ui.separator();
+                    ui.label(RichText::new(format!("speed {}/s (shift x5)", fmt(speed))).strong());
+                });
+                // Speed on a log scale: 1 m/s .. 100 000 km/s fills the bar.
+                let t = ((speed.max(1.0)).log10() / 8.0).clamp(0.0, 1.0) as f32;
+                ui.add(egui::ProgressBar::new(t).desired_height(8.0));
+                ui.add(egui::Slider::new(&mut self.speed_mul, 0.05..=20.0).logarithmic(true).text("speed x"));
+            });
+        });
+    }
+
     fn brush_view(&mut self, ui: &mut Ui) {
         ui.label(RichText::new(self.tool.name()).strong());
         ui.label(self.tool.hint());
@@ -417,6 +455,12 @@ impl Ribbon {
         ui.add(egui::Slider::new(&mut p.climate, 0.0..=1.0).text("climate (cold - hot)"));
         ui.add(egui::Slider::new(&mut p.wetness, 0.0..=1.0).text("wetness"));
         ui.separator();
+        ui.label(RichText::new("Shape of the land").small().weak());
+        ui.add(egui::Slider::new(&mut p.fragmentation, 0.0..=1.0).text("fragmentation"));
+        ui.label(RichText::new("0 = one big supercontinent, 1 = many small plates, seas splitting the land").small().weak());
+        ui.add(egui::Slider::new(&mut p.islands, 0.0..=1.0).text("islands"));
+        ui.label(RichText::new("0 = few islands, 1 = many microcontinents, island arcs and chains").small().weak());
+        ui.separator();
         ui.label(RichText::new("Biomes").small().weak());
         let mode_name = match p.biomes {
             BiomeMode::Earthlike => "Earth-like".to_string(),
@@ -433,10 +477,17 @@ impl Ribbon {
         ui.separator();
         ui.add_enabled(false, egui::Slider::new(&mut p.cave_amount, 0.0..=100.0).text("caves (not yet)"));
         ui.separator();
-        if ui.button("Make this planet").clicked() {
-            self.apply_planet = true;
+        match self.making_progress {
+            Some(p) => {
+                ui.add(egui::ProgressBar::new(p).text(format!("making the world... {:.0}%", p * 100.0)));
+            }
+            None => {
+                if ui.button("Make this planet").clicked() {
+                    self.apply_planet = true;
+                }
+                ui.label(RichText::new("Builds a new planet (plates, mountains, rivers: some seconds the first time). Edits to the current one are lost.").small().weak());
+            }
         }
-        ui.label(RichText::new("Builds a new planet. Edits to the current one are lost.").small().weak());
     }
 
     fn keys_view(&mut self, ui: &mut Ui) {

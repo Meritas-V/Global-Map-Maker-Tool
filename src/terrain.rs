@@ -17,8 +17,14 @@ pub const EARTH_RADIUS_M: f64 = 6_371_000.0;
 pub const MAX_FREQ_CAP: f64 = 16_777_216.0;
 /// The finest terrain feature drawn is about this many screen pixels wide.
 pub const WAVE_PX: f64 = 40.0;
-/// Tallest the land goes, meters.
-pub const MAX_PEAK_M: f64 = 8_848.0;
+/// Absolute limit on the surface height, meters: the bounding sphere of ray tests and a test limit. The ceiling the world
+/// terrain actually bends over at is set by `ceil_start()` / `ceil_peak()` (env CEIL_START / PEAK_M), always below this.
+pub const MAX_PEAK_M: f64 = 100_000.0;
+/// The highest the legacy (non-world) terrain bends toward, meters.
+const LEGACY_PEAK_M: f64 = 8_848.0;
+/// Measured standard deviation of the raw ridged noise (see `rel` in `height_world`): amplitudes below are in meters of
+/// standard deviation, so the noise is divided by this to make a "1300" really mean about 1300 m.
+const RAW_STD: f64 = 0.13;
 /// Deepest the sea goes, meters.
 pub const MAX_DEPTH_M: f64 = 10_994.0;
 
@@ -33,14 +39,19 @@ const MACRO_PEAK_M: f64 = 4_800.0;
 const CRAG_AMP: f64 = 9_000.0;
 const CRAG_PERSISTENCE: f64 = 0.64;
 /// Crag octaves from this one on (about 5 km features and finer) fade faster, so the fine grain stays calm.
-const CRAG_KNEE: u32 = 5;
-const CRAG_FINE_PERSISTENCE: f64 = 0.5;
+const CRAG_KNEE: u32 = 4;
+const CRAG_FINE_PERSISTENCE: f64 = 0.36;
 /// Rounding of the ridge creases in the fine crag octaves (noise units).
 const FINE_CREASE: f64 = 0.05;
 const HILLS_M: f64 = 600.0;
 /// Rolling relief of the plains (meters) and how fast it fades toward fine detail: smooth, soft ground.
 const PLAIN_HILLS_M: f64 = 45.0;
 const HILLS_PERSISTENCE: f64 = 0.5;
+/// Hills and rolling ground: from these octaves on (about 3 km features and finer) the strength falls this fast per
+/// octave, so below that scale the ground is smooth with only a faint grain.
+const HILLS_KNEE: u32 = 6;
+const ROLL_KNEE: u32 = 3;
+const FINE_GRAIN_PERSISTENCE: f64 = 0.33;
 /// Soft rolling hills on the plains: amplitude in meters (a few km wide, fading to nothing at fine scales).
 const PLAIN_ROLL_M: f64 = 450.0;
 /// Mesa terraces: height of one step (m).
@@ -64,7 +75,7 @@ fn soft_peak(h: f64) -> f64 {
     if h <= KNEE {
         return h;
     }
-    let span = MAX_PEAK_M - KNEE;
+    let span = LEGACY_PEAK_M - KNEE;
     KNEE + span * ((h - KNEE) / span).tanh()
 }
 
@@ -84,6 +95,9 @@ fn splitmix(state: &mut u64) -> u64 {
 pub struct Terrain {
     perm: [u8; 512],
     settings: PlanetSettings,
+    /// The generated world (plates, uplift and water: see worldgen.rs). When there is one, the ground is that grid plus
+    /// a fine layer of detail; without one the older noise function below is used (tests and comparisons).
+    world: Option<std::sync::Arc<crate::worldgen::WorldGrid>>,
 }
 
 /// Anything that can say how high the ground is in a direction: the terrain function itself or the
@@ -301,11 +315,30 @@ impl Terrain {
         for i in 0..512 {
             perm[i] = p[i & 255];
         }
-        Terrain { perm, settings: settings.clone() }
+        Terrain { perm, settings: settings.clone(), world: None }
+    }
+
+    /// The same planet, with its ground taken from a generated world.
+    pub fn with_world(mut self, grid: std::sync::Arc<crate::worldgen::WorldGrid>) -> Terrain {
+        self.world = Some(grid);
+        self
+    }
+
+    pub fn has_world(&self) -> bool {
+        self.world.is_some()
+    }
+
+
+    /// The same noise, for other generators (worldgen.rs).
+    pub fn noise3(&self, x: f64, y: f64, z: f64) -> f64 {
+        self.noise(x, y, z)
     }
 
     /// Perlin's improved gradient noise, roughly -1..1.
     fn noise(&self, x: f64, y: f64, z: f64) -> f64 {
+        if self.world.is_some() {
+            return self.noise_aperiodic(x, y, z);
+        }
         let (fx, fy, fz) = (x.floor(), y.floor(), z.floor());
         let xi = (fx as i64).rem_euclid(256) as usize;
         let yi = (fy as i64).rem_euclid(256) as usize;
@@ -342,9 +375,108 @@ impl Terrain {
         )
     }
 
+    /// The same gradient noise, but the lattice corners get their gradients from a hash of their position instead of a
+    /// 256-entry table: the table repeats every 256 cells, which tiles any fine octave over the globe like wallpaper.
+    fn noise_aperiodic(&self, x: f64, y: f64, z: f64) -> f64 {
+        let (fx, fy, fz) = (x.floor(), y.floor(), z.floor());
+        let (xi, yi, zi) = (fx as i64, fy as i64, fz as i64);
+        let (x, y, z) = (x - fx, y - fy, z - fz);
+        let fade = |t: f64| t * t * t * (t * (t * 6.0 - 15.0) + 10.0);
+        let (u, v, w) = (fade(x), fade(y), fade(z));
+        let seed = self.settings.seed;
+        let corner = |dx: i64, dy: i64, dz: i64| -> u8 {
+            let mut s = seed
+                ^ ((xi + dx) as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                ^ ((yi + dy) as u64).wrapping_mul(0xC2B2_AE3D_27D4_EB4F)
+                ^ ((zi + dz) as u64).wrapping_mul(0x1656_67B1_9E37_79F9);
+            (splitmix(&mut s) >> 59) as u8 & 15
+        };
+        let grad = |h: u8, x: f64, y: f64, z: f64| {
+            let u = if h < 8 { x } else { y };
+            let v = if h < 4 { y } else if h == 12 || h == 14 { x } else { z };
+            (if h & 1 == 0 { u } else { -u }) + (if h & 2 == 0 { v } else { -v })
+        };
+        let lerp = |t: f64, a: f64, b: f64| a + t * (b - a);
+        lerp(
+            w,
+            lerp(
+                v,
+                lerp(u, grad(corner(0, 0, 0), x, y, z), grad(corner(1, 0, 0), x - 1.0, y, z)),
+                lerp(u, grad(corner(0, 1, 0), x, y - 1.0, z), grad(corner(1, 1, 0), x - 1.0, y - 1.0, z)),
+            ),
+            lerp(
+                v,
+                lerp(u, grad(corner(0, 0, 1), x, y, z - 1.0), grad(corner(1, 0, 1), x - 1.0, y, z - 1.0)),
+                lerp(u, grad(corner(0, 1, 1), x, y - 1.0, z - 1.0), grad(corner(1, 1, 1), x - 1.0, y - 1.0, z - 1.0)),
+            ),
+        )
+    }
+
     /// Octave weight: 1 well below the detail limit, fading to 0 at it.
     fn octave_weight(freq: f64, max_freq: f64) -> f64 {
         (max_freq / freq).log2().clamp(0.0, 1.0)
+    }
+
+    /// In world mode every octave looks at the lattice from its own angle: gradient noise lines up with its lattice axes,
+    /// and with all octaves on the same lattice the grain adds up into long straight streaks. Turning each octave by a
+    /// different rotation spreads that out in every direction. (The legacy terrain keeps its lattice as it was.)
+    fn octave_point(&self, o: u32, x: f64, y: f64, z: f64) -> (f64, f64, f64) {
+        if self.world.is_none() {
+            return (x, y, z);
+        }
+        static TABLE: std::sync::OnceLock<Vec<[f64; 9]>> = std::sync::OnceLock::new();
+        let t = TABLE.get_or_init(|| {
+            (0..40)
+                .map(|i| {
+                    let i = i as f64;
+                    let a = [ (i * 1.7 + 1.0).sin(), (i * 2.3).cos(), (i * 0.9 + 2.0).sin() + 0.3 ];
+                    let l = (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt();
+                    let (ux, uy, uz) = (a[0] / l, a[1] / l, a[2] / l);
+                    let ang = 0.9 + i * 1.3;
+                    let (c, s) = (ang.cos(), ang.sin());
+                    let k = 1.0 - c;
+                    // Rodrigues' rotation about (ux, uy, uz).
+                    [
+                        c + ux * ux * k, ux * uy * k - uz * s, ux * uz * k + uy * s,
+                        uy * ux * k + uz * s, c + uy * uy * k, uy * uz * k - ux * s,
+                        uz * ux * k - uy * s, uz * uy * k + ux * s, c + uz * uz * k,
+                    ]
+                })
+                .collect()
+        });
+        let m = &t[(o as usize).min(39)];
+        (m[0] * x + m[1] * y + m[2] * z, m[3] * x + m[4] * y + m[5] * z, m[6] * x + m[7] * y + m[8] * z)
+    }
+
+    /// "Eroded" fractal noise: every octave is damped by how steep the ground already is (the sum of the slopes of the
+    /// octaves below it), so slopes keep growing finer ridges and gullies while the flat bits (valley floors, plateaus)
+    /// stay smooth. That is what water does to a landscape, and it works at any scale and any place without a grid.
+    fn eroded_fbm(&self, d: DVec3, f0: f64, octaves: u32, max_freq: f64, damping: f64) -> f64 {
+        let (mut sum, mut amp, mut norm, mut f) = (0.0, 1.0, 0.0, f0);
+        let (mut gx, mut gy, mut gz) = (0.0, 0.0, 0.0);
+        for o in 0..octaves {
+            let w = Self::octave_weight(f, max_freq);
+            if w <= 0.0 {
+                break;
+            }
+            let off = 17.3 * o as f64;
+            let (px, py, pz) = self.octave_point(o, d.x * f + off, d.y * f - off, d.z * f + 0.5 * off);
+            let n = self.noise(px, py, pz);
+            const E: f64 = 0.02;
+            // Slope of this octave in noise units, scaled so that it is relative to the octave's own strength.
+            let dx = (self.noise(px + E, py, pz) - n) / E;
+            let dy = (self.noise(px, py + E, pz) - n) / E;
+            let dz = (self.noise(px, py, pz + E) - n) / E;
+            gx += dx * amp;
+            gy += dy * amp;
+            gz += dz * amp;
+            let damp = 1.0 / (1.0 + damping * (gx * gx + gy * gy + gz * gz));
+            sum += n * amp * damp * w;
+            norm += amp;
+            amp *= 0.5;
+            f *= 2.0;
+        }
+        sum / norm.max(1e-9)
     }
 
     /// Fractal noise: each octave doubles the frequency and scales the strength by `persistence`.
@@ -362,7 +494,8 @@ impl Terrain {
             if w > 0.0 {
                 // Each octave gets its own offset so the lattices don't line up.
                 let off = 17.3 * o as f64;
-                let n = self.noise(d.x * f + off, d.y * f - off, d.z * f + 0.5 * off);
+                let (px, py, pz) = self.octave_point(o, d.x * f + off, d.y * f - off, d.z * f + 0.5 * off);
+                let n = self.noise(px, py, pz);
                 // Ridged octaves are measured from their average, so leaving octaves out (low detail) leaves the average
                 // behind instead of a big hole: zooming out must not sink the mountains.
                 let v = if ridged {
@@ -400,7 +533,10 @@ impl Terrain {
             BiomeMode::Patchwork => (0.5 + 2.2 * self.fbm(d, 4.0, 0.5, 3, NO_LIMIT, false), 0.5 + 2.2 * self.fbm(rot, 3.0, 0.5, 3, NO_LIMIT, false)),
             _ => {
                 let lat = d.z.clamp(-1.0, 1.0).asin();
-                let inland = smooth(0.05, 0.35, self.fbm(d, 1.4, 0.5, 4, NO_LIMIT, false) - self.sea());
+                let inland = match self.world.as_ref() {
+                    Some(w) => smooth(0.0, 900.0, w.height_smooth(d)),
+                    None => smooth(0.05, 0.35, self.fbm(d, 1.4, 0.5, 4, NO_LIMIT, false) - self.sea()),
+                };
                 (
                     lat.cos().powf(1.3) + 0.6 * self.fbm(d, 2.3, 0.5, 3, NO_LIMIT, false),
                     0.55 + 0.20 * (6.0 * lat).cos() + 0.8 * self.fbm(rot, 2.0, 0.5, 3, NO_LIMIT, false) - 0.15 * inland,
@@ -430,7 +566,269 @@ impl Terrain {
 
     /// The terrain function itself: height in meters above the sea surface, with detail up to `max_freq`.
     pub fn height_fn(&self, d: DVec3, max_freq: f64) -> f64 {
-        self.height_raw(d, max_freq) - self.settings.sea_level_m
+        match self.world.as_ref() {
+            Some(w) => self.height_world(w, d, max_freq) - self.settings.sea_level_m,
+            None => self.height_raw(d, max_freq) - self.settings.sea_level_m,
+        }
+    }
+
+    /// The ground of a generated world: the smooth grid height, a wandering fractal coast, and fine relief below the
+    /// grid that is rough on steep ground and calm in the big valleys.
+    fn height_world(&self, w: &crate::worldgen::WorldGrid, d: DVec3, max_freq: f64) -> f64 {
+        // The finest thing the grid can say is about two of its cells wide; the noise starts there.
+        let cell = std::f64::consts::FRAC_PI_2 / w.n as f64;
+        let f0 = 0.5 / cell;
+        // The grid has 20 km cells, and its contours show it: diagonal coasts come out as even scallops, straight edges run
+        // along the cell lines. Looking the grid up through a warp breaks all of that up.
+        // Each scale fades out when the mesh is too coarse to show it (same rule as the octaves), so it cannot alias into jitter.
+        let gw = |k: f64, f: f64, a: f64| self.noise(d.x * f + k, d.y * f - k, d.z * f + 0.5 * k) * a * Self::octave_weight(f, max_freq);
+        // Four scales (about 100 km, 33 km, 10 km and 3 km wavelength) so a coast has bays inside bays, not one smooth S.
+        // The two finest warps (about 10 km and 3 km) moved the shoreline sideways by whole kilometres on flat coasts, whatever the
+        // slope, and read as a squiggly, serrated coast. They are turned down (WARP2 / WARP3 multiply them; 1 = the old strength).
+        let wk = warp_k(); let comp = |o: f64| gw(5.0 + o, 60.0, 0.0034) + gw(105.0 + o, 190.0, 0.0017 * wk[0]) + gw(205.0 + o, 640.0, 0.0004 * wk[1]) + gw(305.0 + o, 2100.0, 0.00008 * wk[2]);
+        let dg = (d + DVec3::new(comp(0.0), comp(14.0), comp(36.0))).normalize();
+        let base = w.height_smooth(dg);
+        // The grid is a lattice of 20 km cells and the sea-level contour of its interpolation scallops at the lattice pitch
+        // (even teeth along diagonal coasts, lobes along straight ones). Averaging the height over a disc about one cell wide
+        // removes that pitch exactly, and leaves the coast where it was (the mean of a sloping field is the field).
+        let base = if base.abs() < 260.0 && coast_blur_km() > 0.0 {
+            let eps = coast_blur_km() * 1000.0 / EARTH_RADIUS_M;
+            let a = if d.x.abs() < 0.8 { DVec3::X } else { DVec3::Y };
+            let u1 = d.cross(a).normalize();
+            let u2 = d.cross(u1);
+            let mut s = base;
+            for k in 0..8 {
+                let ang = std::f64::consts::TAU * (k as f64 + 0.5) / 8.0;
+                s += w.height_smooth((dg + (u1 * ang.cos() + u2 * ang.sin()) * eps).normalize());
+            }
+            let avg = s / 9.0;
+            let m = 1.0 - smooth(160.0, 260.0, base.abs());
+            base + (avg - base) * m
+        } else {
+            base
+        };
+        // The grid's very highest cells are table tops (the solver piles uplift there): ease them down so relief can ride on
+        // top of them instead of being cut off by the ceiling.
+        // Broad high belts: stretch what the grid says above `stretch_start()` so whole ranges stand taller, not just their crests.
+        let base = if base > stretch_start() { stretch_start() + (base - stretch_start()) * stretch_k() } else { base };
+let (es, ew) = (ease_start(), ease_span());
+        let base = if base > es { es + ew * ((base - es) / ew).tanh() } else { base };
+        // Near the coast the grid is nearly flat, so a little fractal noise decides where exactly the water ends:
+        // bays, spits and islets at every scale instead of a smooth blob.
+        let near_coast = 1.0 - smooth(60.0, 160.0, base.abs());
+        // Some coasts are ragged and some are smooth: the strength follows slow noise, and the noise dies off a little faster
+        // toward the fine scales, so the shoreline is not the same squiggle everywhere.
+        let ragged = 0.3 + 1.0 * smooth(-0.35, 0.35, self.fbm(d, 5.0, 0.5, 3, max_freq, false));
+        // Persistence 0.34 (was 0.42): on a nearly flat shore the fine octaves move the waterline by whole kilometres, so
+        // they are calmed to stop the squiggle; the big bays keep their size.
+        let b = if near_coast > 0.0 {
+            // On a nearly flat shore a few metres of noise move the waterline by kilometres, so the noise is limited to what
+            // moves the line sideways by at most `coast_lat_m()` (slope x distance): steep coasts keep all of it, flat plains
+            // get a calm, natural shoreline instead of a squiggle.
+            let eps = 3000.0 / EARTH_RADIUS_M;
+            let t1 = if d.x.abs() < 0.8 { DVec3::X } else { DVec3::Y };
+            let t1 = d.cross(t1).normalize();
+            let t2 = d.cross(t1);
+            let gx = w.height_smooth((dg + t1 * eps).normalize()) - w.height_smooth((dg - t1 * eps).normalize());
+            let gy = w.height_smooth((dg + t2 * eps).normalize()) - w.height_smooth((dg - t2 * eps).normalize());
+            let slope = (gx * gx + gy * gy).sqrt() / 6000.0;
+            let amp = (70.0 * ragged * near_coast).min(slope * coast_lat_m());
+            base + self.fbm(d, 3.0 * f0, 0.34, 14, max_freq, false) * amp
+        } else {
+            base
+        };
+        let land = smooth(15.0, 300.0, b);
+        if v2_on() {
+            return self.height_v2(w, d, dg, b, land, max_freq);
+        }
+        // The relief the grid cannot show: ridges and gullies starting at about 300 km, strongest where the ground is
+        // high and steep, calm in the big river valleys.
+        // Warp where the ridges are looked up with a slow noise field, so they bend instead of running straight.
+        let warp = |k: f64| self.noise(d.x * 9.0 + k, d.y * 9.0 - k, d.z * 9.0 + 0.5 * k) * 0.012;
+        let dw = (d + DVec3::new(warp(31.0), warp(57.0), warp(83.0))).normalize();
+        // The valley mask comes from a 20 km grid: look it up through a second, finer warp so its cell edges do not show.
+        let warp2 = |k: f64| self.noise(d.x * 70.0 + k, d.y * 70.0 - k, d.z * 70.0 + 0.5 * k) * 0.0035;
+        // Built on the same warped lookup as the base height, so rivers sit where the grid put them.
+        let dv = (dg + DVec3::new(warp2(11.0), warp2(23.0), warp2(47.0))).normalize();
+        let rough = (120.0 + 0.6 * b.max(0.0)).min(2200.0) * (1.0 - 0.75 * w.valley_at(dv));
+        let e = self.eroded_fbm(dw, f0 / 8.0, 26, max_freq, 0.8);
+        // Break the symmetry of the old noise: peaks a bit sharper than the dips (hills stand out, valleys are shallower).
+        let e = if e > 0.0 { e * e_up() } else { e * e_down() } * e_k();
+        // Slow "character" field (regions about 700 km wide): some places are rough and tall, some calm. It scales both the
+        // old noise and the mountain relief, so the terrain is not equally busy everywhere.
+        let chr = 0.6 + 0.9 * smooth(-0.35, 0.35, self.fbm(d, 7.0, 0.5, 3, max_freq, false));
+        let n = self.fbm(d, f0, 0.5, 22, max_freq, false);
+        let vv = w.valley_at(dv);
+        // High ground is where the grid says least about the relief (a summit is flat at 20 km), so the fine noise carries
+        // it: stronger with height, plus sharp ridged crags on the real mountains.
+        let mountain_t = smooth(900.0, 3200.0, b);
+        let crag = if mountain_t > 0.0 {
+            // Big ridges and valleys a few tens of km apart give the mountains their height; the finer crags on top give the
+            // rock its texture and are kept lower so the whole thing is not wrinkled noise.
+            let big = self.fbm_ex(dw, big_f(), 0.5, 6, max_freq, true, u32::MAX, 0.5) * (big_amp() / RAW_STD);
+            let crags = self.fbm_ex(dw, crag_f(), 0.64, 20, max_freq, true, 3, 0.30) * (crag_amp() / RAW_STD);
+            // Up and down are scaled apart: peaks get the up gain, and the dips get a small NEGATIVE gain, so a dip turns into
+            // a low bump. The terrain never digs below the grid height, and the zero crossings become sharp valley creases.
+            let rel = big + crags;
+            // The gain slides smoothly from the down gain to the up gain as the noise climbs from 0 to `ramp()` meters, so there
+            // is no kink where the noise crosses zero (a kink there turns the relief into mesas with cliff walls).
+            let rel = rel * (mtn_down() + (mtn_up() - mtn_down()) * smooth(0.0, gain_ramp(), rel));
+            // Soft limits so a crest or a valley never goes off the scale (a clamp would leave flat tables): crests bend over
+            // toward `cap_up()` meters above the grid, valleys toward `cap_dn()` below it.
+            let rel = if rel > 0.0 { cap_up() * (rel / cap_up()).tanh() } else { -cap_dn() * (-rel / cap_dn()).tanh() };
+            let rel = rel * chr * mountain_t * land * (1.0 - 0.5 * vv);
+            // Valleys can only cut a fraction of the way down from the ground they sit on: tall belts get deep valleys between
+            // their crests (so the tops are ridges, not flat table tops), foothills only shallow ones, and nothing digs below sea.
+            let lim = dip_frac() * b.max(1.0);
+            if rel < 0.0 { -lim * (-rel / lim).tanh() } else { rel }
+        } else {
+            0.0
+        };
+        // Gullies that follow the slope of the grid (steeper ground gets more), on top of a calmer version of the noise.
+        let gully = if land > 0.0 { self.gullies(w, dg, max_freq) * gully_k() * land * (1.0 - 0.75 * vv) } else { 0.0 };
+        // Big valleys sit a little below their sides, so the rivers have a floor to run on.
+        let incise = 45.0 * vv * smooth(120.0, 400.0, b);
+        let h = b + e * 5.0 * rough * chr * land * (0.55 + 0.5 * mountain_t) + crag + gully - incise + n * 25.0 * smooth(-250.0, -1200.0, b);
+        // The coast lift (+30 m over the first 8 m, env LIFT_AMP / LIFT_RANGE) and the ceiling are in `top_shape`. (A gentler 12 m over 40 m was
+        // tried: the beach vanished and artifacts showed, so it is back at 30 / 8.)
+        self.top_shape(h)
+    }
+
+    /// The last steps shared by both terrain generators: the small lift at the coast, the soft ceiling, the depth floor.
+    fn top_shape(&self, mut h: f64) -> f64 {
+        h += lift_amp() * smooth(0.0, lift_range(), h);
+        // Soft ceiling instead of a hard clamp: a hard cut turns the highest summits into dead-flat tables.
+        let (c0, c1) = (ceil_start(), ceil_peak());
+        if h > c0 {
+            let span = (c1 - c0).max(1.0);
+            h = c0 + span * ((h - c0) / span).tanh();
+        }
+        h.max(-MAX_DEPTH_M)
+    }
+
+    /// Terrain v2 (env TERRAIN_V2=1): the detail on top of the world grid is a short stack of noise layers written in metres.
+    /// Layer k has wavelength `lam0 / 2^k` metres and height `amp * (wavelength / lam0)^H` metres, so the first layers
+    /// (about 40 km wide) carry the big shapes and each finer layer is smaller. A layer only shows when the view is fine enough
+    /// for it (`octave_weight`), so the far view has two or three layers and every step of zoom adds one or two more, down to
+    /// about a metre. The lower layers do not depend on the zoom, so zooming adds detail without moving anything.
+    /// What the layers do depends on the place: the sea gets none (smooth), fields get low rounded layers that shrink fast,
+    /// mountains (decided by the grid height) get tall ridged layers that shrink slowly, big valleys calm things down.
+    fn height_v2(&self, w: &crate::worldgen::WorldGrid, d: DVec3, dg: DVec3, b: f64, land: f64, max_freq: f64) -> f64 {
+        let p = v2_params();
+        // The valley mask comes from a 20 km grid: look it up through a finer warp so its cell edges do not show (as in v1).
+        let warp2 = |k: f64| self.noise(d.x * 70.0 + k, d.y * 70.0 - k, d.z * 70.0 + 0.5 * k) * 0.0035;
+        let dv = (dg + DVec3::new(warp2(11.0), warp2(23.0), warp2(47.0))).normalize();
+        let vv = w.valley_at(dv);
+        let mt = smooth(900.0, 3200.0, b);
+        let a0 = p.amp_field + (p.amp_mtn - p.amp_field) * mt;
+        let hh = p.h_field + (p.h_mtn - p.h_field) * mt;
+        let mut rel = 0.0;
+        if land > 0.0 {
+            let mut k = 0u32;
+            loop {
+                let lam = p.lam0_m * 0.5f64.powi(k as i32);
+                if lam < p.min_m {
+                    break;
+                }
+                // One unit of the noise is one metre: the point is d * radius, divided by the wavelength.
+                let f = EARTH_RADIUS_M / lam;
+                let wt = Self::octave_weight(f, max_freq);
+                if wt <= 0.0 {
+                    break;
+                }
+                let off = 17.3 * k as f64;
+                let (px, py, pz) = self.octave_point(k, d.x * f + off, d.y * f - off, d.z * f + 0.5 * off);
+                let n = self.noise(px, py, pz);
+                // Rounded in the fields, ridged on mountains; both scaled to a standard deviation of 1.
+                let ridged = ((1.0 - n.abs()).powi(2) - 0.635) / 0.228;
+                let v = (1.0 - mt) * (n / 0.269) + mt * ridged;
+                rel += a0 * (lam / p.lam0_m).powf(hh) * v * wt;
+                k += 1;
+            }
+            rel *= land * (1.0 - 0.6 * vv);
+        }
+        // Soft limits, as in v1: crests bend over toward cap_up(), valleys can only cut a fraction of the way down.
+        let rel = if rel > 0.0 { cap_up() * (rel / cap_up()).tanh() } else { -cap_dn() * (-rel / cap_dn()).tanh() };
+        let rel = if rel < 0.0 {
+            let lim = dip_frac() * b.max(1.0);
+            -lim * (-rel / lim).tanh()
+        } else {
+            rel
+        };
+        let incise = 45.0 * vv * smooth(120.0, 400.0, b);
+        self.top_shape(b + rel - incise)
+    }
+
+    /// Fine relief that runs down the slope of the grid: stripes of V-shaped gullies with rounded ridges between them,
+    /// from about 8 km wide down to metres. Each octave is a sum of stripe waves from the lattice cells around the point
+    /// (Gaussian-weighted, all lying across the slope direction), so the stripes stay continuous where cells meet and fade
+    /// where they disagree. Strength grows with the slope; flat ground gets none.
+    fn gullies(&self, w: &crate::worldgen::WorldGrid, d: DVec3, max_freq: f64) -> f64 {
+        const R: f64 = 6_371_000.0;
+        let cell = std::f64::consts::FRAC_PI_2 / w.n as f64;
+        let helper = if d.x.abs() < 0.8 { DVec3::X } else { DVec3::Y };
+        let t1 = d.cross(helper).normalize();
+        let t2 = d.cross(t1);
+        let eps = 0.6 * cell;
+        let hx = (w.height_smooth((d + t1 * eps).normalize()) - w.height_smooth((d - t1 * eps).normalize())) / (2.0 * eps);
+        let hy = (w.height_smooth((d + t2 * eps).normalize()) - w.height_smooth((d - t2 * eps).normalize())) / (2.0 * eps);
+        let g = (hx * hx + hy * hy).sqrt();
+        let slope = g / R;
+        let gate = smooth(0.003, 0.08, slope);
+        if gate <= 0.0 {
+            return 0.0;
+        }
+        let down = (t1 * hx + t2 * hy) / g;
+        // The slope direction is turned a little by slow noise, so gullies fan out and converge instead of running as
+        // parallel combs over a whole flank.
+        let ang = 0.45 * self.noise(d.x * 38.0 + 3.1, d.y * 38.0 - 1.7, d.z * 38.0 + 8.3);
+        let down = down * ang.cos() + d.cross(down) * ang.sin();
+        let across = d.cross(down);
+        let seed = self.settings.seed;
+        let mut sum = 0.0;
+        let mut lambda_m = 8000.0;
+        for o in 0..10u32 {
+            let f = R / lambda_m;
+            let wt = Self::octave_weight(f, max_freq);
+            if wt > 0.0 {
+                let p = d * f;
+                // Slow wobble in the stripe phase makes the spacing uneven; a slow gain makes some stretches of slope
+                // deeply cut and others nearly smooth.
+                let wob = 2.2 * self.noise(p.x * 0.3 + 1.3 * o as f64, p.y * 0.3, p.z * 0.3 - 0.7 * o as f64);
+                let gain = 0.25 + 1.1 * smooth(-0.45, 0.5, self.noise(p.x * 0.17 - 2.0, p.y * 0.17 + 1.0 * o as f64, p.z * 0.17));
+                let (bx, by, bz) = ((p.x - 0.5).floor() as i64, (p.y - 0.5).floor() as i64, (p.z - 0.5).floor() as i64);
+                let (mut cs, mut sn, mut wsum) = (0.0, 0.0, 0.0);
+                for i in 0..2 {
+                    for j in 0..2 {
+                        for k in 0..2 {
+                            let (cx, cy, cz) = (bx + i, by + j, bz + k);
+                            let mut s = seed ^ (o as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+                            for v in [cx, cy, cz] {
+                                s = (s ^ v as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                                s ^= s >> 31;
+                            }
+                            let r = |sh: u32| ((s >> sh) & 0xFFFF) as f64 / 65535.0;
+                            let q = DVec3::new(cx as f64 + 0.5 + (r(0) - 0.5) * 0.9, cy as f64 + 0.5 + (r(16) - 0.5) * 0.9, cz as f64 + 0.5 + (r(32) - 0.5) * 0.9);
+                            let rel = p - q;
+                            let wgt = (-rel.length_squared() / 0.5).exp();
+                            let phase = std::f64::consts::TAU * rel.dot(across) + wob;
+                            cs += wgt * phase.cos();
+                            sn += wgt * phase.sin();
+                            wsum += wgt;
+                        }
+                    }
+                }
+                let (vx, vy) = (cs / wsum.max(1e-9), sn / wsum.max(1e-9));
+                let m = (vx * vx + vy * vy).sqrt();
+                // |sin| has a sharp V where it crosses zero (the gully) and round tops (the ridge between gullies).
+                let val = vy.abs() - 0.64 * m;
+                // The widest octaves (8, 4 km) show from orbit as saw teeth along belts: keep them gentle.
+                let big = [0.12, 0.3, 0.6][(o as usize).min(2)] * if o < 3 { 1.0 } else { 0.0 } + if o >= 3 { 1.0 } else { 0.0 };
+                sum += val * 0.10 * lambda_m * wt * gain * big;
+            }
+            lambda_m *= 0.5;
+        }
+        sum * gate
     }
 
     fn height_raw(&self, d: DVec3, max_freq: f64) -> f64 {
@@ -474,9 +872,9 @@ impl Terrain {
         // belts, hills mostly there too, and the plains between stay smooth with only gentle rolling.
         let rugged = smooth(0.04, 0.45, mountain);
         let crags = self.fbm_ex(dw, 7.0 * 16.0, CRAG_PERSISTENCE, 18, max_freq, true, CRAG_KNEE, CRAG_FINE_PERSISTENCE) * CRAG_AMP * rugged * self.settings.mountains;
-        let hills = self.fbm(dw, 30.0, HILLS_PERSISTENCE, 18, max_freq, false) * (PLAIN_HILLS_M + (HILLS_M - PLAIN_HILLS_M) * smooth(0.04, 0.6, mountain)) * shape.hills;
+        let hills = self.fbm_ex(dw, 30.0, HILLS_PERSISTENCE, 18, max_freq, false, HILLS_KNEE, FINE_GRAIN_PERSISTENCE) * (PLAIN_HILLS_M + (HILLS_M - PLAIN_HILLS_M) * smooth(0.04, 0.6, mountain)) * shape.hills;
         // Rolling country: soft hills a few km across, strongest on the plains (mountains have their own relief).
-        let rolling = self.fbm(dw, 500.0, 0.5, 14, max_freq, false) * PLAIN_ROLL_M * (1.0 - 0.8 * smooth(0.04, 0.5, mountain)) * shape.hills;
+        let rolling = self.fbm_ex(dw, 500.0, 0.5, 14, max_freq, false, ROLL_KNEE, FINE_GRAIN_PERSISTENCE) * PLAIN_ROLL_M * (1.0 - 0.8 * smooth(0.04, 0.5, mountain)) * shape.hills;
         // Near the coast the relief may only add, never dig: otherwise flat land just above sea level gets
         // dips below zero and turns into scattered ponds with sand rims. The dig allowed grows with the land's rise.
         let relief = hills + rolling + crags;
@@ -863,4 +1261,181 @@ mod tests {
         // Water is still decided by the true height.
         assert_eq!(color_in_range_s(-5.0, 0.0, 0.0, DEFAULT_COVER, 1.0, 500.0), color_c(-5.0, 0.0, DEFAULT_COVER));
     }
+}
+
+fn env_f64(name: &str, default: f64) -> f64 {
+    std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
+}
+
+/// Std of the small crag layer in meters (before the up/down gain).
+fn crag_amp() -> f64 {
+    static A: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    *A.get_or_init(|| env_f64("CRAG_STD", 600.0))
+}
+
+/// Std of the big ridge layer in meters (before the up/down gain).
+fn big_amp() -> f64 {
+    static A: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    *A.get_or_init(|| env_f64("BIG_STD", 1300.0))
+}
+
+/// Gain on the positive half of the mountain relief.
+fn mtn_up() -> f64 {
+    static A: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    *A.get_or_init(|| env_f64("MTN_UP", 10.0))
+}
+
+/// Gain on the negative half; negative means dips flip into low bumps.
+fn mtn_down() -> f64 {
+    static A: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    *A.get_or_init(|| env_f64("MTN_DOWN", 2.0))
+}
+
+/// Gain on the positive half of the old noise term.
+fn e_up() -> f64 {
+    static A: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    *A.get_or_init(|| env_f64("E_UP", 1.3))
+}
+
+/// Gain on the negative half of the old noise term.
+fn e_down() -> f64 {
+    static A: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    *A.get_or_init(|| env_f64("E_DOWN", 0.6))
+}
+
+fn big_f() -> f64 {
+    static A: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    *A.get_or_init(|| env_f64("BIG_F", 60.0))
+}
+
+fn crag_f() -> f64 {
+    static A: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    *A.get_or_init(|| env_f64("CRAG_F", 112.0))
+}
+
+fn gully_k() -> f64 {
+    static A: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    *A.get_or_init(|| env_f64("GULLY_K", 0.4))
+}
+
+fn e_k() -> f64 {
+    static A: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    *A.get_or_init(|| env_f64("E_K", 0.1))
+}
+
+fn ease_start() -> f64 {
+    static A: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    *A.get_or_init(|| env_f64("EASE_START", 12000.0))
+}
+
+fn ease_span() -> f64 {
+    static A: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    *A.get_or_init(|| env_f64("EASE_SPAN", 4000.0))
+}
+
+fn cap_up() -> f64 {
+    static A: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    *A.get_or_init(|| env_f64("CAP_UP", 10000.0))
+}
+
+fn cap_dn() -> f64 {
+    static A: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    *A.get_or_init(|| env_f64("CAP_DN", 9000.0))
+}
+
+fn gain_ramp() -> f64 {
+    static A: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    *A.get_or_init(|| env_f64("RAMP", 3000.0))
+}
+
+fn stretch_start() -> f64 {
+    static A: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    *A.get_or_init(|| env_f64("STRETCH_START", 2500.0))
+}
+
+fn stretch_k() -> f64 {
+    static A: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    *A.get_or_init(|| env_f64("STRETCH_K", 1.8))
+}
+
+/// Height where the soft ceiling starts to bend the summits over, meters.
+fn ceil_start() -> f64 {
+    static A: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    *A.get_or_init(|| env_f64("CEIL_START", 25_000.0).min(MAX_PEAK_M - 100.0))
+}
+
+/// The height the world terrain can never exceed (the soft ceiling levels off here), meters.
+fn ceil_peak() -> f64 {
+    static A: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    *A.get_or_init(|| env_f64("PEAK_M", 30_000.0).min(MAX_PEAK_M))
+}
+
+/// Deepest a valley may cut, as a fraction of the height of the ground it is cut into.
+fn dip_frac() -> f64 {
+    static A: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    *A.get_or_init(|| env_f64("DIP_FRAC", 0.55))
+}
+
+/// Largest sideways shift (meters) the coast noise may give the waterline.
+fn coast_lat_m() -> f64 {
+    static A: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    *A.get_or_init(|| env_f64("COAST_LAT_M", 3000.0))
+}
+
+fn warp_k() -> [f64; 3] {
+    static A: std::sync::OnceLock<[f64; 3]> = std::sync::OnceLock::new();
+    *A.get_or_init(|| [env_f64("WARP1", 1.0), env_f64("WARP2", 0.4), env_f64("WARP3", 0.0)])
+}
+
+fn coast_blur_km() -> f64 {
+    static A: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    *A.get_or_init(|| env_f64("COAST_BLUR_KM", 10.0))
+}
+
+fn lift_amp() -> f64 {
+    static A: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    *A.get_or_init(|| env_f64("LIFT_AMP", 30.0))
+}
+fn lift_range() -> f64 {
+    static A: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    *A.get_or_init(|| env_f64("LIFT_RANGE", 8.0))
+}
+
+/// Heights (m, smoothed) where the beach colour starts to fade and where it is gone: full sand up to `lo`, grass from
+/// `hi`. Env `BEACH_LO` / `BEACH_HI`. (Was 4..40; the coast lift makes the first metres steep, so that left only a thin
+/// strip of full sand.)
+pub fn beach_range() -> (f32, f32) {
+    static A: std::sync::OnceLock<(f32, f32)> = std::sync::OnceLock::new();
+    *A.get_or_init(|| (env_f64("BEACH_LO", 10.0) as f32, env_f64("BEACH_HI", 60.0) as f32))
+}
+
+struct V2Params {
+    lam0_m: f64,
+    min_m: f64,
+    amp_field: f64,
+    h_field: f64,
+    amp_mtn: f64,
+    h_mtn: f64,
+}
+
+/// Terrain v2 switch (env TERRAIN_V2=1). Off by default: the old generator stays as it was.
+fn v2_on() -> bool {
+    static A: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *A.get_or_init(|| env_f64("TERRAIN_V2", 0.0) > 0.5)
+}
+
+/// Settings of terrain v2, all in metres. `V2_LAM0_KM` is the wavelength of the first layer (the grid cannot say anything
+/// finer than about 40 km), `V2_MIN_M` the finest layer; `V2_AMP_*` the height of the first layer in fields / on mountains,
+/// `V2_H_*` how fast the layers shrink with their wavelength (1 = the height keeps the same ratio to the width, smaller =
+/// fine layers keep more height).
+fn v2_params() -> &'static V2Params {
+    static A: std::sync::OnceLock<V2Params> = std::sync::OnceLock::new();
+    A.get_or_init(|| V2Params {
+        lam0_m: env_f64("V2_LAM0_KM", 40.0) * 1000.0,
+        min_m: env_f64("V2_MIN_M", 1.0),
+        amp_field: env_f64("V2_AMP_F", 80.0),
+        h_field: env_f64("V2_H_F", 0.85),
+        amp_mtn: env_f64("V2_AMP_M", 2600.0),
+        h_mtn: env_f64("V2_H_M", 0.9),
+    })
 }

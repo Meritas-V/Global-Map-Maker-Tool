@@ -184,3 +184,20 @@ fn settings_globe() {
         std::fs::write(format!("/tmp/sg_{i}.ppm"), render(&cam, &tiles, 640, 360)).unwrap();
     }
 }
+
+/// The generated world through the real pipeline (tiles, meshes, shading): the globe from three sides and lower.
+/// Run: cargo test --release --test preview world_globe -- --ignored
+#[test]
+#[ignore]
+fn world_globe() {
+    use global_map_maker::planet::PlanetSettings;
+    use global_map_maker::worldgen::{WorldGrid, WORLD_LEVEL};
+    let s = PlanetSettings::default();
+    let g = WorldGrid::load_or_make(std::path::Path::new("cache/world"), &s, WORLD_LEVEL, None);
+    let tiles = TileStore::new(Terrain::with_settings(&s).with_world(std::sync::Arc::new(g)));
+    let tag = std::env::var("PREVIEW_TAG").unwrap_or_else(|_| "w".into());
+    for (i, (yaw, d, pitch)) in [(0.0f64, 1.05f64, 0.9f64), (1.0, 1.05, 0.9), (3.0, 1.05, 0.9), (5.0, 1.05, 0.9), (0.5, 1.012, 0.9), (4.0, 1.012, 0.9)].iter().enumerate() {
+        let cam = Camera { yaw: *yaw, pitch: *pitch, distance: *d, floor: 1.0, fly: None };
+        std::fs::write(format!("/tmp/{tag}_{i}.ppm"), render(&cam, &tiles, 800, 600)).unwrap();
+    }
+}
